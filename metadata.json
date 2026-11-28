@@ -1,0 +1,6 @@
+{
+  "name": "EIDOS",
+  "description": "Сенсорная интерактивная игра для работы с понятиями и отношениями через управление виртуальным шариком наклонами смартфона.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

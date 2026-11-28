@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">EIDOS</string>
+    <string name="app_subtitle">Сенсорная игра для работы с понятиями</string>
+    <string name="action_start">Начать</string>
+    <string name="action_settings">Настройки</string>
+    <string name="action_stats">Тест-панель</string>
+    <string name="action_calibrate">Калибровка</string>
+    <string name="action_set_neutral">Задать нейтраль</string>
+    <string name="action_begin_session">Начать сессию</string>
+    <string name="action_skip_to_manual">Ручной режим</string>
+    <string name="action_reset_neutral">Сбросить</string>
+    <string name="action_pause">Пауза</string>
+    <string name="action_resume">Продолжить</string>
+    <string name="action_restart">Начать заново</string>
+    <string name="action_home">На главную</string>
+    <string name="action_play_again">Ещё раз</string>
+    <string name="action_back">Назад</string>
+    <string name="mode_sensors">Датчики</string>
+    <string name="mode_manual">Ручной</string>
+    <string name="calibration_instruction">Удерживайте телефон удобно. Затем слегка наклоните его влево, вправо, вперёд и назад.</string>
+    <string name="calibration_disclaimer">Калибровка настраивает только удобство и точность управления.</string>
+    <string name="sensor_unavailable_notice">Датчики движения не обнаружены — активирован ручной режим управления.</string>
+    <string name="manual_drag_hint">Ручной режим: ведите шарик касанием по полю</string>
+    <string name="sensor_tilt_hint">Наклоняйте смартфон, чтобы вести шарик</string>
+    <string name="cd_back">Вернуться назад</string>
+    <string name="cd_pause">Пауза игры</string>
+    <string name="cd_settings">Открыть настройки</string>
+    <string name="cd_stats">Открыть тестовую панель и историю</string>
+    <string name="cd_recalibrate">Повторить калибровку</string>
+</resources>
