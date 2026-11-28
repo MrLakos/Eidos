@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -22,7 +24,10 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CenterFocusStrong
+import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -55,12 +60,10 @@ import com.example.model.TaskType
 import com.example.ui.EidosUiState
 import com.example.ui.components.GameFieldCanvas
 import com.example.ui.components.SensoryBadge
-import com.example.ui.components.resolveConceptColor
 import com.example.ui.theme.EidosBgDeep
 import com.example.ui.theme.EidosCoral
 import com.example.ui.theme.EidosCoralContainer
 import com.example.ui.theme.EidosCyan
-import com.example.ui.theme.EidosCyanGlow
 import com.example.ui.theme.EidosMint
 import com.example.ui.theme.EidosMintContainer
 import com.example.ui.theme.EidosOnCyan
@@ -86,6 +89,13 @@ fun GameScreen(
     BackHandler(onBack = onTogglePause)
 
     val task = uiState.activeTask
+    val modeAccent = task?.type?.accentColor ?: EidosCyan
+    val modeIcon = when (task?.type) {
+        TaskType.HOLD -> Icons.Rounded.CenterFocusStrong
+        TaskType.RECOGNITION -> Icons.Rounded.Explore
+        TaskType.RELATION -> Icons.Rounded.Hub
+        null -> Icons.Rounded.CenterFocusStrong
+    }
 
     Box(
         modifier = Modifier
@@ -101,7 +111,7 @@ fun GameScreen(
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // 1. Compact Top HUD (task type, progress, level, pause)
+            // 1. Mode-Tinted Compact Top HUD
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -115,11 +125,22 @@ fun GameScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = task?.type?.titleRu ?: "EIDOS",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = EidosCyanGlow
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = modeIcon,
+                                contentDescription = null,
+                                tint = modeAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = task?.type?.titleRu ?: "EIDOS",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = modeAccent
+                            )
+                        }
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -145,7 +166,7 @@ fun GameScreen(
 
                     LinearProgressIndicator(
                         progress = { sessionProgress },
-                        color = EidosCyan,
+                        color = modeAccent,
                         trackColor = EidosSurfaceElevated,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -174,14 +195,8 @@ fun GameScreen(
                 }
             }
 
-            // 2. Active Concept & Task Cue Strip (large readable words + sensory marker)
+            // 2. Mode-Differentiated Concept / Question Header
             if (task != null) {
-                val cueAccent = resolveConceptColor(
-                    concept = task.focusConcept,
-                    colorMarkerEnabled = uiState.settings.colorMarkerEnabled,
-                    saturation = uiState.settings.sensorySaturation
-                )
-                // Gradually soften prompt visual cue in Recognition as adaptation rises (§5 Rule 6)
                 val badgeAlpha = if (task.type == TaskType.RECOGNITION) {
                     task.difficulty.hintProminence.coerceIn(0.35f, 1f)
                 } else {
@@ -189,9 +204,9 @@ fun GameScreen(
                 }
 
                 Surface(
-                    color = EidosSurface.copy(alpha = 0.88f),
+                    color = EidosSurface.copy(alpha = 0.90f),
                     shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, cueAccent.copy(alpha = 0.42f)),
+                    border = BorderStroke(1.2.dp, modeAccent.copy(alpha = 0.48f)),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 4.dp)
@@ -215,28 +230,46 @@ fun GameScreen(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Text(
-                                text = task.promptPrimary,
-                                style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
-                                color = EidosTextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!task.promptSecondary.isNullOrBlank()) {
+                            if (task.type == TaskType.RELATION && !task.promptSecondary.isNullOrBlank()) {
+                                // In Relation mode, spotlight the semantic question first!
                                 Text(
                                     text = task.promptSecondary,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = EidosTextSecondary,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = EidosTextPrimary,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                Text(
+                                    text = "Опора: ${task.promptPrimary}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = modeAccent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            } else {
+                                Text(
+                                    text = task.promptPrimary,
+                                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = EidosTextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!task.promptSecondary.isNullOrBlank()) {
+                                    Text(
+                                        text = task.promptSecondary,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = EidosTextSecondary,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // 3. Main Game Field (occupies primary screen real estate)
+            // 3. Main 3-Layer Game Field (Orb always glides ABOVE text labels!)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -249,11 +282,55 @@ fun GameScreen(
                     holdProgress = uiState.holdProgress,
                     feedbackPulses = uiState.feedbackPulses,
                     settings = uiState.settings,
+                    taskType = task?.type,
+                    anchorNode = task?.anchorNode,
+                    particles = uiState.particles,
+                    orbPulseIntensity = uiState.orbPulseIntensity,
+                    orbAccentColor = uiState.orbAccentColor,
+                    fieldAccentFlash = uiState.fieldAccentFlash,
+                    fieldFlashColor = uiState.fieldFlashColor,
+                    ambientClockSec = uiState.ambientClockSec,
+                    taskSpawnProgress = uiState.taskSpawnProgress,
                     showNeutralGuide = false,
                     onFieldSizeChanged = onFieldSizeChanged,
                     onManualDrag = onManualDrag,
                     onManualRelease = onManualRelease
                 )
+
+                // Brief non-blocking mode shift pill at top of field when switching task modes
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = uiState.modeTransitionText != null,
+                    enter = fadeIn() + slideInVertically { -it / 2 },
+                    exit = fadeOut() + slideOutVertically { -it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 24.dp)
+                ) {
+                    val label = uiState.modeTransitionText.orEmpty()
+                    Surface(
+                        color = EidosSurface.copy(alpha = 0.92f),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, modeAccent.copy(alpha = 0.72f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = modeIcon,
+                                contentDescription = null,
+                                tint = modeAccent,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = modeAccent
+                            )
+                        }
+                    }
+                }
             }
 
             // 4. Compact Bottom Status / Control Hint
@@ -267,9 +344,9 @@ fun GameScreen(
                 if (banner != null) {
                     Surface(
                         color = if (uiState.statusIsPositive) {
-                            EidosMintContainer.copy(alpha = 0.9f)
+                            EidosMintContainer.copy(alpha = 0.92f)
                         } else {
-                            EidosCoralContainer.copy(alpha = 0.9f)
+                            EidosCoralContainer.copy(alpha = 0.92f)
                         },
                         shape = RoundedCornerShape(999.dp),
                         border = BorderStroke(

@@ -24,13 +24,19 @@ import com.example.model.EidosSettings
 import com.example.model.FeedbackPulse
 import com.example.model.SensorySaturation
 import com.example.model.SessionSummary
+import com.example.model.SparkParticle
 import com.example.model.TaskMetric
 import com.example.model.TaskType
+import com.example.ui.components.resolveConceptColor
+import com.example.ui.theme.EidosCyan
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 
 data class EidosUiState(
     val screen: AppScreen = AppScreen.START,
@@ -45,14 +51,27 @@ data class EidosUiState(
     val ball: BallState = BallState(),
     val activeTask: ActiveTask? = null,
     val activeTargetId: String? = null,
-    val holdProgress: Float = 0f,          // 0..1 progress ring on currently hovered target
+    val holdProgress: Float = 0f,
     val isPaused: Boolean = false,
     val statusBanner: String? = null,
     val statusIsPositive: Boolean = true,
+    val modeTransitionText: String? = null,
     val feedbackPulses: List<FeedbackPulse> = emptyList(),
+    val particles: List<SparkParticle> = emptyList(),
+    val orbPulseIntensity: Float = 0f,
+    val orbAccentColor: Color = EidosCyan,
+    val fieldAccentFlash: Float = 0f,
+    val fieldFlashColor: Color = EidosCyan,
+    val ambientClockSec: Float = 0f,
+    val taskSpawnProgress: Float = 1f,
     val difficulty: DifficultyParams = DifficultyParams(),
     val lastSummary: SessionSummary? = null,
     val sessionHistory: List<SessionSummary> = emptyList(),
+    // Auto-calibration state
+    val autoCalibMode: Boolean = true,
+    val autoCalibProgress: Float = 0f,
+    val autoCalibDone: Boolean = false,
+    val showFineTuneCalibration: Boolean = false,
     val calibrationJustSaved: Boolean = false
 )
 
@@ -69,11 +88,8 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(EidosUiState())
     val uiState: StateFlow<EidosUiState> = _uiState.asStateFlow()
 
-    // Field geometry aspect ratio (width / height) for pixel-accurate circular collision checks
     private var fieldScaleX: Float = 1f
     private var fieldScaleY: Float = 1f
-
-    // Manual drag steering state (normalized coordinates)
     private var manualDragTarget: Pair<Float, Float>? = null
 
     // Per-task runtime tracking
@@ -84,9 +100,25 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
     private var taskAttempts: Int = 0
     private var taskFirstCorrectEnteredMs: Long? = null
     private var taskTransitionDelaySec: Float = 0f
+    private var taskGraceRemainingSec: Float = 0f
+    private var taskSpawnElapsedSec: Float = 1f
     private var statusClearTimerSec: Float = 0f
+    private var modeBannerTimerSec: Float = 0f
     private var calibrationBannerTimerSec: Float = 0f
     private var wrongTargetCooldowns = mutableMapOf<String, Float>()
+    private var blockedUntilExitTargetIds = mutableSetOf<String>()
+    private var lastHoveredTargetId: String? = null
+    private var holdRhythmStepFired: Int = 0
+
+    // Auto-calibration sampling state
+    private var autoCalibElapsedSec: Float = 0f
+    private var autoCalibSampleCount: Int = 0
+    private var autoCalibSumX: Float = 0f
+    private var autoCalibSumY: Float = 0f
+    private var lastRawX: Float = 0f
+    private var lastRawY: Float = 0f
+    private var autoCalibAdvanceDelaySec: Float = 0f
+    private var lastTaskType: TaskType? = null
 
     init {
         val hasSensor = sensorController.isSensorAvailable
@@ -141,7 +173,7 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
         fieldScaleY = heightPx / minDim
     }
 
-    // --- Navigation & Flow ---
+    // --- Navigation & Streamlined Calibration Flow ---
 
     fun onStartClicked() {
         val state = _uiState.value
@@ -151,16 +183,22 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
 
         if (state.settings.controlMode == ControlMode.SENSORS && state.isSensorAvailable) {
             sensorController.start()
+            resetAutoCalibrationCounters()
             _uiState.update {
                 it.copy(
                     screen = AppScreen.CALIBRATION,
                     sensorAccessConfirmed = true,
+                    autoCalibMode = true,
+                    autoCalibProgress = 0f,
+                    autoCalibDone = false,
+                    showFineTuneCalibration = false,
                     calibrationJustSaved = false,
-                    ball = BallState()
+                    ball = BallState(),
+                    feedbackPulses = emptyList(),
+                    particles = emptyList()
                 )
             }
         } else {
-            // In manual mode, user can still inspect calibration or jump straight in — start session immediately for short path!
             startNewGameSession()
         }
     }
@@ -170,6 +208,8 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
         ballPhysics.resetToCenter()
         calibration.resetFilter()
         manualDragTarget = null
+        resetAutoCalibrationCounters()
+
         if (state.isSensorAvailable) {
             val updatedSettings = state.settings.copy(controlMode = ControlMode.SENSORS)
             storage.saveSettings(updatedSettings)
@@ -179,19 +219,59 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                     settings = updatedSettings,
                     screen = AppScreen.CALIBRATION,
                     sensorAccessConfirmed = true,
+                    autoCalibMode = false,
+                    autoCalibProgress = 0f,
+                    autoCalibDone = false,
+                    showFineTuneCalibration = true,
                     calibrationJustSaved = false,
-                    ball = BallState()
+                    ball = BallState(),
+                    feedbackPulses = emptyList(),
+                    particles = emptyList()
                 )
             }
         } else {
             _uiState.update {
                 it.copy(
                     screen = AppScreen.CALIBRATION,
+                    autoCalibMode = false,
+                    showFineTuneCalibration = true,
                     sensorNotice = "Датчики движения не обнаружены — доступен ручной режим.",
                     ball = BallState()
                 )
             }
         }
+    }
+
+    fun toggleFineTuneCalibration() {
+        val willShow = !_uiState.value.showFineTuneCalibration
+        if (willShow) {
+            // Stop auto-advance so user can adjust sensitivity calmly
+            autoCalibAdvanceDelaySec = 0f
+            _uiState.update {
+                it.copy(
+                    showFineTuneCalibration = true,
+                    autoCalibMode = false
+                )
+            }
+        } else {
+            resetAutoCalibrationCounters()
+            _uiState.update {
+                it.copy(
+                    showFineTuneCalibration = false,
+                    autoCalibMode = true,
+                    autoCalibProgress = 0f,
+                    autoCalibDone = false
+                )
+            }
+        }
+    }
+
+    private fun resetAutoCalibrationCounters() {
+        autoCalibElapsedSec = 0f
+        autoCalibSampleCount = 0
+        autoCalibSumX = 0f
+        autoCalibSumY = 0f
+        autoCalibAdvanceDelaySec = 0f
     }
 
     fun captureNeutralPosition() {
@@ -201,7 +281,12 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
         ballPhysics.resetToCenter(clearTrail = false)
         feedbackController.playCalibrated(_uiState.value.settings)
         calibrationBannerTimerSec = 1.6f
-        _uiState.update { it.copy(calibrationJustSaved = true) }
+        _uiState.update {
+            it.copy(
+                calibrationJustSaved = true,
+                feedbackPulses = it.feedbackPulses + FeedbackPulse(0f, 0f, EidosCyan, true)
+            )
+        }
     }
 
     fun resetNeutralPosition() {
@@ -237,17 +322,27 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
         calibration.resetFilter()
         manualDragTarget = null
         wrongTargetCooldowns.clear()
+        blockedUntilExitTargetIds.clear()
+        lastHoveredTargetId = null
+        holdRhythmStepFired = 0
         taskTransitionDelaySec = 0f
+        lastTaskType = null
 
         val firstTask = taskEngine.nextTask(
             index = 0,
             difficulty = adaptationEngine.currentParams(),
-            nowMs = SystemClock.elapsedRealtime()
+            nowMs = SystemClock.elapsedRealtime(),
+            ballNormX = 0f,
+            ballNormY = 0f
         )
         taskAttempts = 0
         taskFirstCorrectEnteredMs = null
+        taskGraceRemainingSec = TASK_SPAWN_GRACE_SEC
+        taskSpawnElapsedSec = 0f
 
         firstTask?.let {
+            lastTaskType = it.type
+            modeBannerTimerSec = 1.5f
             feedbackController.playConceptAppear(it.focusConcept.soundHz, state.settings)
         }
 
@@ -260,7 +355,13 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                 holdProgress = 0f,
                 ball = BallState(),
                 feedbackPulses = emptyList(),
+                particles = emptyList(),
+                orbPulseIntensity = 0f,
+                orbAccentColor = EidosCyan,
+                fieldAccentFlash = 0f,
+                taskSpawnProgress = 0f,
                 statusBanner = null,
+                modeTransitionText = firstTask?.let { t -> "${t.type.titleRu} · ${t.type.modeSubtitleRu}" },
                 difficulty = adaptationEngine.currentParams()
             )
         }
@@ -276,7 +377,9 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                 activeTask = null,
                 holdProgress = 0f,
                 feedbackPulses = emptyList(),
-                statusBanner = null
+                particles = emptyList(),
+                statusBanner = null,
+                modeTransitionText = null
             )
         }
     }
@@ -310,17 +413,15 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
         when (state.screen) {
             AppScreen.START -> Unit
             AppScreen.CALIBRATION -> navigateToStart()
-            AppScreen.PLAYING -> {
-                if (state.isPaused) {
-                    togglePause()
-                } else {
-                    togglePause()
-                }
-            }
+            AppScreen.PLAYING -> togglePause()
             AppScreen.SUMMARY -> navigateToStart()
             AppScreen.SETTINGS, AppScreen.STATS -> {
                 val dest = state.previousScreen
-                if (dest == AppScreen.PLAYING && state.settings.controlMode == ControlMode.SENSORS && state.isSensorAvailable && !state.isPaused) {
+                if (dest == AppScreen.PLAYING &&
+                    state.settings.controlMode == ControlMode.SENSORS &&
+                    state.isSensorAvailable &&
+                    !state.isPaused
+                ) {
                     sensorController.start()
                 }
                 _uiState.update { it.copy(screen = dest) }
@@ -401,7 +502,7 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Frame Loop (called from Compose LaunchedEffect withFrameNanos) ---
+    // --- 60fps Frame Loop ---
 
     fun onFrameTick(dtSec: Float) {
         val state = _uiState.value
@@ -409,6 +510,7 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
         if (state.screen == AppScreen.PLAYING && state.isPaused) return
 
         val dt = dtSec.coerceIn(0.001f, 0.05f)
+        val nextClock = state.ambientClockSec + dt
         val raw = sensorController.rawTilt.value
         val calibrated = calibration.process(
             raw = raw,
@@ -418,8 +520,8 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
 
         val maxTrail = when {
             state.settings.animationIntensity == AnimationIntensity.REDUCED -> 5
-            state.settings.sensorySaturation == SensorySaturation.LOW -> 8
-            else -> 16
+            state.settings.sensorySaturation == SensorySaturation.LOW -> 9
+            else -> 18
         }
 
         val useManual = state.settings.controlMode == ControlMode.MANUAL
@@ -431,45 +533,181 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
 
         val newBall = ballPhysics.step(
             dtSec = dt,
-            controlX = if (useManual) 0f else calibrated.x,
-            controlY = if (useManual) 0f else calibrated.y,
+            controlX = if (useManual || (state.screen == AppScreen.CALIBRATION && state.autoCalibMode)) 0f else calibrated.x,
+            controlY = if (useManual || (state.screen == AppScreen.CALIBRATION && state.autoCalibMode)) 0f else calibrated.y,
             manualTarget = if (useManual) manualDragTarget else null,
             speedScale = speedScale,
             maxTrailLength = maxTrail
         )
 
-        // Advance visual pulses
         val nextPulses = state.feedbackPulses
             .map { it.copy(ageSec = it.ageSec + dt) }
             .filterNot { it.isFinished }
 
-        // Handle calibration banner timer
+        val nextParticles = state.particles
+            .map { it.copy(ageSec = it.ageSec + dt) }
+            .filterNot { it.isFinished }
+
+        val nextOrbPulse = (state.orbPulseIntensity - dt * 1.9f).coerceAtLeast(0f)
+        val nextFieldFlash = (state.fieldAccentFlash - dt * 1.65f).coerceAtLeast(0f)
+
         var calibSaved = state.calibrationJustSaved
         if (calibrationBannerTimerSec > 0f) {
             calibrationBannerTimerSec -= dt
             if (calibrationBannerTimerSec <= 0f) calibSaved = false
         }
 
+        // --- Seamless Automatic Calibration Logic ---
         if (state.screen == AppScreen.CALIBRATION) {
-            _uiState.update {
-                it.copy(
-                    rawTilt = raw,
-                    calibratedControl = calibrated,
-                    ball = newBall,
-                    feedbackPulses = nextPulses,
-                    calibrationJustSaved = calibSaved
-                )
+            if (state.autoCalibMode && !state.autoCalibDone) {
+                if (raw.hasReceivedData) {
+                    val movement = hypot((raw.x - lastRawX).toDouble(), (raw.y - lastRawY).toDouble()).toFloat()
+                    lastRawX = raw.x
+                    lastRawY = raw.y
+
+                    // Accumulate steady reading smoothly (tolerant to natural handheld micro-sway)
+                    val gain = if (movement < 0.08f) 1.0f else 0.35f
+                    autoCalibElapsedSec += dt * gain
+                    autoCalibSumX += raw.x
+                    autoCalibSumY += raw.y
+                    autoCalibSampleCount++
+
+                    val progress = (autoCalibElapsedSec / AUTO_CALIB_DURATION_SEC).coerceIn(0f, 1f)
+                    if (progress >= 1f && autoCalibSampleCount > 0) {
+                        val avgRaw = RawTiltSample(
+                            x = autoCalibSumX / autoCalibSampleCount,
+                            y = autoCalibSumY / autoCalibSampleCount,
+                            hasReceivedData = true
+                        )
+                        calibration.captureNeutral(avgRaw)
+                        storage.saveNeutralCalibration(calibration.neutralX, calibration.neutralY)
+                        ballPhysics.resetToCenter(clearTrail = true)
+                        feedbackController.playCalibrated(state.settings)
+                        autoCalibAdvanceDelaySec = 0.42f
+
+                        _uiState.update {
+                            it.copy(
+                                rawTilt = raw,
+                                calibratedControl = calibrated,
+                                ball = BallState(),
+                                autoCalibProgress = 1f,
+                                autoCalibDone = true,
+                                orbPulseIntensity = 1f,
+                                orbAccentColor = EidosCyan,
+                                fieldAccentFlash = 0.85f,
+                                fieldFlashColor = EidosCyan,
+                                feedbackPulses = nextPulses + listOf(
+                                    FeedbackPulse(0f, 0f, EidosCyan, true, durationSec = 0.55f),
+                                    FeedbackPulse(0f, 0f, Color(0xFF34D399), true, durationSec = 0.65f, delaySec = 0.1f)
+                                ),
+                                particles = nextParticles,
+                                ambientClockSec = nextClock
+                            )
+                        }
+                        return
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                rawTilt = raw,
+                                calibratedControl = calibrated,
+                                ball = newBall,
+                                autoCalibProgress = progress,
+                                feedbackPulses = nextPulses,
+                                particles = nextParticles,
+                                orbPulseIntensity = nextOrbPulse,
+                                fieldAccentFlash = nextFieldFlash,
+                                ambientClockSec = nextClock
+                            )
+                        }
+                        return
+                    }
+                } else {
+                    // Fallback timer if sensor hardware never emits events (e.g., flat emulator)
+                    autoCalibElapsedSec += dt
+                    val progress = (autoCalibElapsedSec / 1.4f).coerceIn(0f, 1f)
+                    if (progress >= 1f) {
+                        feedbackController.playCalibrated(state.settings)
+                        autoCalibAdvanceDelaySec = 0.35f
+                        _uiState.update {
+                            it.copy(
+                                rawTilt = raw,
+                                calibratedControl = calibrated,
+                                ball = BallState(),
+                                autoCalibProgress = 1f,
+                                autoCalibDone = true,
+                                feedbackPulses = nextPulses + FeedbackPulse(0f, 0f, EidosCyan, true),
+                                ambientClockSec = nextClock
+                            )
+                        }
+                        return
+                    }
+                    _uiState.update {
+                        it.copy(
+                            rawTilt = raw,
+                            calibratedControl = calibrated,
+                            ball = newBall,
+                            autoCalibProgress = progress,
+                            feedbackPulses = nextPulses,
+                            ambientClockSec = nextClock
+                        )
+                    }
+                    return
+                }
+            } else if (state.autoCalibMode && state.autoCalibDone) {
+                autoCalibAdvanceDelaySec -= dt
+                _uiState.update {
+                    it.copy(
+                        rawTilt = raw,
+                        calibratedControl = calibrated,
+                        ball = BallState(),
+                        feedbackPulses = nextPulses,
+                        particles = nextParticles,
+                        orbPulseIntensity = nextOrbPulse,
+                        fieldAccentFlash = nextFieldFlash,
+                        ambientClockSec = nextClock
+                    )
+                }
+                if (autoCalibAdvanceDelaySec <= 0f) {
+                    startNewGameSession()
+                }
+                return
+            } else {
+                // Fine-tune live preview mode
+                _uiState.update {
+                    it.copy(
+                        rawTilt = raw,
+                        calibratedControl = calibrated,
+                        ball = newBall,
+                        feedbackPulses = nextPulses,
+                        particles = nextParticles,
+                        orbPulseIntensity = nextOrbPulse,
+                        fieldAccentFlash = nextFieldFlash,
+                        calibrationJustSaved = calibSaved,
+                        ambientClockSec = nextClock
+                    )
+                }
+                return
             }
-            return
         }
 
         // --- Active Playing Logic ---
         var nextStatusBanner = state.statusBanner
         if (statusClearTimerSec > 0f) {
             statusClearTimerSec -= dt
-            if (statusClearTimerSec <= 0f) {
-                nextStatusBanner = null
-            }
+            if (statusClearTimerSec <= 0f) nextStatusBanner = null
+        }
+
+        var nextModeBanner = state.modeTransitionText
+        if (modeBannerTimerSec > 0f) {
+            modeBannerTimerSec -= dt
+            if (modeBannerTimerSec <= 0f) nextModeBanner = null
+        }
+
+        // Smooth task reveal & cognitive read-grace window
+        taskSpawnElapsedSec += dt
+        val spawnProgress = (taskSpawnElapsedSec / 0.34f).coerceIn(0f, 1f)
+        if (taskGraceRemainingSec > 0f) {
+            taskGraceRemainingSec = (taskGraceRemainingSec - dt).coerceAtLeast(0f)
         }
 
         // Cooldown decay for wrong targets
@@ -491,19 +729,38 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                     calibratedControl = calibrated,
                     ball = newBall,
                     feedbackPulses = nextPulses,
-                    statusBanner = nextStatusBanner
+                    particles = nextParticles,
+                    orbPulseIntensity = nextOrbPulse,
+                    fieldAccentFlash = nextFieldFlash,
+                    statusBanner = nextStatusBanner,
+                    modeTransitionText = nextModeBanner,
+                    ambientClockSec = nextClock,
+                    taskSpawnProgress = spawnProgress
                 )
             }
             if (taskTransitionDelaySec <= 0f) {
-                advanceToNextTaskOrSummary()
+                advanceToNextTaskOrSummary(newBall.normX, newBall.normY)
             }
             return
         }
 
-        val task = state.activeTask ?: return
+        val rawTask = state.activeTask ?: return
+        // Decay wrong-target micro-shake timers
+        val task = if (rawTask.targets.any { it.shakeRemainingSec > 0f }) {
+            rawTask.copy(
+                targets = rawTask.targets.map { t ->
+                    if (t.shakeRemainingSec > 0f) {
+                        t.copy(shakeRemainingSec = (t.shakeRemainingSec - dt).coerceAtLeast(0f))
+                    } else t
+                }
+            )
+        } else {
+            rawTask
+        }
+
         val nowMs = SystemClock.elapsedRealtime()
 
-        // Find if the ball center is inside any target zone (aspect-corrected circular hit test)
+        // Aspect-corrected circular hit test
         var insideTargetId: String? = null
         var bestDistToCorrect = Float.MAX_VALUE
         var bestCorrectRadius = task.difficulty.targetRadiusNorm
@@ -518,10 +775,20 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
             }
             if (dist <= target.radiusNorm * 0.96f) {
                 insideTargetId = target.id
+            } else {
+                // Once the ball leaves a previously-overlapping target, re-arm it!
+                blockedUntilExitTargetIds.remove(target.id)
             }
         }
 
-        val hoveredTarget = task.targets.firstOrNull { it.id == insideTargetId }
+        val isBlockedByGraceOrReentry = taskGraceRemainingSec > 0f ||
+            (insideTargetId != null && insideTargetId in blockedUntilExitTargetIds)
+
+        val hoveredTarget = if (isBlockedByGraceOrReentry) {
+            null
+        } else {
+            task.targets.firstOrNull { it.id == insideTargetId }
+        }
         val isHoldingCorrect = hoveredTarget?.isCorrect == true
 
         if (isHoldingCorrect && taskFirstCorrectEnteredMs == null) {
@@ -538,9 +805,35 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
         var newHoldProgress = state.holdProgress
         var updatedTask = task
         var updatedPulses = nextPulses
+        var updatedParticles = nextParticles
         var statusPos = state.statusIsPositive
+        var updatedOrbPulse = nextOrbPulse
+        var updatedOrbAccent = EidosCyan
+        var updatedFieldFlash = nextFieldFlash
+        var updatedFieldFlashColor = state.fieldFlashColor
 
         if (hoveredTarget != null && !wrongTargetCooldowns.containsKey(hoveredTarget.id)) {
+            val targetAccent = resolveConceptColor(
+                concept = hoveredTarget.concept,
+                colorMarkerEnabled = state.settings.colorMarkerEnabled,
+                saturation = state.settings.sensorySaturation
+            )
+            updatedOrbAccent = targetAccent
+
+            // Trigger delicate tactile/audio dialogue the moment orb enters a target
+            if (hoveredTarget.id != lastHoveredTargetId) {
+                lastHoveredTargetId = hoveredTarget.id
+                holdRhythmStepFired = 0
+                feedbackController.playTargetEnter(hoveredTarget.concept.soundHz, state.settings)
+                updatedPulses = updatedPulses + FeedbackPulse(
+                    normX = hoveredTarget.normX,
+                    normY = hoveredTarget.normY,
+                    color = targetAccent,
+                    isPositive = true,
+                    durationSec = 0.36f
+                )
+            }
+
             if (hoveredTarget.id == state.activeTargetId) {
                 val rate = 1f / task.requiredHoldSec.coerceAtLeast(0.35f)
                 newHoldProgress = (state.holdProgress + dt * rate).coerceAtMost(1f)
@@ -549,10 +842,34 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                 newHoldProgress = (dt / task.requiredHoldSec.coerceAtLeast(0.35f)).coerceAtMost(1f)
             }
 
+            // Rhythmic hold resonance ticks at 33% and 66% in Hold mode
+            if (task.type == TaskType.HOLD) {
+                if (newHoldProgress >= 0.33f && holdRhythmStepFired < 1) {
+                    holdRhythmStepFired = 1
+                    feedbackController.playHoldRhythmTick(1, hoveredTarget.concept.soundHz, state.settings)
+                    updatedPulses = updatedPulses + FeedbackPulse(
+                        normX = hoveredTarget.normX,
+                        normY = hoveredTarget.normY,
+                        color = targetAccent,
+                        isPositive = true,
+                        durationSec = 0.45f
+                    )
+                } else if (newHoldProgress >= 0.66f && holdRhythmStepFired < 2) {
+                    holdRhythmStepFired = 2
+                    feedbackController.playHoldRhythmTick(2, hoveredTarget.concept.soundHz, state.settings)
+                    updatedPulses = updatedPulses + FeedbackPulse(
+                        normX = hoveredTarget.normX,
+                        normY = hoveredTarget.normY,
+                        color = targetAccent,
+                        isPositive = true,
+                        durationSec = 0.45f
+                    )
+                }
+            }
+
             if (newHoldProgress >= 1f) {
                 taskAttempts++
                 if (hoveredTarget.isCorrect) {
-                    // Task completed!
                     val completionMs = (nowMs - task.startedAtMs).coerceAtLeast(100L)
                     val reactionMs = ((taskFirstCorrectEnteredMs ?: nowMs) - task.startedAtMs).coerceAtLeast(100L)
                     val motorPercent = ballPhysics.computeTaskMotorAccuracyPercent()
@@ -573,22 +890,62 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                     val nextDifficulty = adaptationEngine.recordOutcome(metric)
                     storage.saveDifficultyLevel(nextDifficulty.level)
 
-                    feedbackController.playSuccess(state.settings)
-                    updatedPulses = updatedPulses + FeedbackPulse(
-                        normX = hoveredTarget.normX,
-                        normY = hoveredTarget.normY,
-                        color = if (state.settings.colorMarkerEnabled) hoveredTarget.concept.color else Color(0xFF34D399),
-                        isPositive = true
+                    feedbackController.playSuccess(hoveredTarget.concept.soundHz, state.settings)
+
+                    val celebrateColor = if (state.settings.colorMarkerEnabled) {
+                        hoveredTarget.concept.color
+                    } else {
+                        Color(0xFF34D399)
+                    }
+                    // Multi-ring luminous shockwave + radial particles + orb surge + arena breath
+                    updatedPulses = updatedPulses + listOf(
+                        FeedbackPulse(
+                            normX = hoveredTarget.normX,
+                            normY = hoveredTarget.normY,
+                            color = celebrateColor,
+                            isPositive = true,
+                            durationSec = 0.68f,
+                            delaySec = 0f
+                        ),
+                        FeedbackPulse(
+                            normX = hoveredTarget.normX,
+                            normY = hoveredTarget.normY,
+                            color = Color.White,
+                            isPositive = true,
+                            durationSec = 0.72f,
+                            delaySec = 0.11f
+                        )
                     )
+                    val particleCount = if (state.settings.animationIntensity == AnimationIntensity.REDUCED) 4 else 10
+                    updatedParticles = updatedParticles + List(particleCount) { i ->
+                        val angle = (i.toDouble() / particleCount.toDouble()) * 2.0 * PI
+                        SparkParticle(
+                            originX = hoveredTarget.normX,
+                            originY = hoveredTarget.normY,
+                            dirX = cos(angle).toFloat(),
+                            dirY = sin(angle).toFloat(),
+                            maxDist = if (i % 2 == 0) 0.34f else 0.24f,
+                            color = if (i % 3 == 0) Color.White else celebrateColor,
+                            sizeDp = if (i % 2 == 0) 4.2f else 2.8f,
+                            durationSec = 0.58f
+                        )
+                    }
+                    updatedOrbPulse = 1f
+                    updatedOrbAccent = celebrateColor
+                    updatedFieldFlash = 0.9f
+                    updatedFieldFlashColor = celebrateColor
+
                     nextStatusBanner = when (task.type) {
                         TaskType.HOLD -> "Удержано: ${hoveredTarget.concept.ru} / ${hoveredTarget.concept.en}"
-                        TaskType.RECOGNITION -> "Верно: ${hoveredTarget.concept.ru} / ${hoveredTarget.concept.en}"
-                        TaskType.RELATION -> "Связь найдена: ${hoveredTarget.concept.ru}"
+                        TaskType.RECOGNITION -> "Точно: ${hoveredTarget.concept.ru} / ${hoveredTarget.concept.en}"
+                        TaskType.RELATION -> "Связь: ${task.focusConcept.ru} → ${hoveredTarget.concept.ru}"
                     }
                     statusPos = true
-                    statusClearTimerSec = 0.85f
-                    taskTransitionDelaySec = 0.72f
+                    statusClearTimerSec = 0.92f
+                    taskTransitionDelaySec = 0.78f
                     newHoldProgress = 1f
+                    lastHoveredTargetId = null
+                    holdRhythmStepFired = 0
 
                     _uiState.update {
                         it.copy(
@@ -598,36 +955,51 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                             activeTargetId = newActiveTargetId,
                             holdProgress = newHoldProgress,
                             feedbackPulses = updatedPulses,
+                            particles = updatedParticles,
+                            orbPulseIntensity = updatedOrbPulse,
+                            orbAccentColor = updatedOrbAccent,
+                            fieldAccentFlash = updatedFieldFlash,
+                            fieldFlashColor = updatedFieldFlashColor,
                             statusBanner = nextStatusBanner,
                             statusIsPositive = statusPos,
+                            modeTransitionText = nextModeBanner,
+                            ambientClockSec = nextClock,
+                            taskSpawnProgress = spawnProgress,
                             difficulty = nextDifficulty
                         )
                     }
                     return
                 } else {
-                    // Wrong target chosen — gentle feedback, dim target briefly, allow retry
+                    // Gentle, unmistakable error response with damped target micro-shake
                     feedbackController.playError(state.settings)
                     wrongTargetCooldowns[hoveredTarget.id] = 1.15f
                     updatedTask = task.copy(
                         targets = task.targets.map { t ->
-                            if (t.id == hoveredTarget.id) t.copy(wrongTriggered = true) else t
+                            if (t.id == hoveredTarget.id) {
+                                t.copy(wrongTriggered = true, shakeRemainingSec = 0.36f)
+                            } else t
                         }
                     )
                     updatedPulses = updatedPulses + FeedbackPulse(
                         normX = hoveredTarget.normX,
                         normY = hoveredTarget.normY,
                         color = Color(0xFFF87171),
-                        isPositive = false
+                        isPositive = false,
+                        durationSec = 0.52f
                     )
+                    updatedFieldFlash = 0.5f
+                    updatedFieldFlashColor = Color(0xFFF87171)
                     nextStatusBanner = "Другое понятие — попробуйте ещё раз"
                     statusPos = false
                     statusClearTimerSec = 1.4f
                     newHoldProgress = 0f
                     newActiveTargetId = null
+                    lastHoveredTargetId = null
                 }
             }
         } else {
-            // Smooth decay when exiting target zone (consistent rule per §6A)
+            lastHoveredTargetId = null
+            holdRhythmStepFired = 0
             if (state.holdProgress > 0f) {
                 val decayRate = if (task.type == TaskType.HOLD) 0.55f else 1.4f
                 newHoldProgress = (state.holdProgress - dt * decayRate).coerceAtLeast(0f)
@@ -648,19 +1020,29 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                 activeTargetId = newActiveTargetId,
                 holdProgress = newHoldProgress,
                 feedbackPulses = updatedPulses,
+                particles = updatedParticles,
+                orbPulseIntensity = updatedOrbPulse,
+                orbAccentColor = updatedOrbAccent,
+                fieldAccentFlash = updatedFieldFlash,
+                fieldFlashColor = updatedFieldFlashColor,
                 statusBanner = nextStatusBanner,
-                statusIsPositive = statusPos
+                statusIsPositive = statusPos,
+                modeTransitionText = nextModeBanner,
+                ambientClockSec = nextClock,
+                taskSpawnProgress = spawnProgress
             )
         }
     }
 
-    private fun advanceToNextTaskOrSummary() {
+    private fun advanceToNextTaskOrSummary(ballNormX: Float, ballNormY: Float) {
         currentTaskIndex++
         val state = _uiState.value
         val nextTask = taskEngine.nextTask(
             index = currentTaskIndex,
             difficulty = adaptationEngine.currentParams(),
-            nowMs = SystemClock.elapsedRealtime()
+            nowMs = SystemClock.elapsedRealtime(),
+            ballNormX = ballNormX,
+            ballNormY = ballNormY
         )
 
         if (nextTask == null) {
@@ -670,8 +1052,31 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
 
         ballPhysics.resetTaskMotorMetrics()
         wrongTargetCooldowns.clear()
+        blockedUntilExitTargetIds.clear()
+        lastHoveredTargetId = null
+        holdRhythmStepFired = 0
         taskAttempts = 0
         taskFirstCorrectEnteredMs = null
+        taskGraceRemainingSec = TASK_SPAWN_GRACE_SEC
+        taskSpawnElapsedSec = 0f
+
+        // Extra re-entry safety: if ball happens to overlap any newly spawned target, require exit first
+        nextTask.targets.forEach { target ->
+            val dx = (ballNormX - target.normX) * fieldScaleX
+            val dy = (ballNormY - target.normY) * fieldScaleY
+            val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (dist <= target.radiusNorm * 1.12f) {
+                blockedUntilExitTargetIds.add(target.id)
+            }
+        }
+
+        val modeChanged = lastTaskType != nextTask.type
+        lastTaskType = nextTask.type
+        val modeBanner = if (modeChanged) {
+            "${nextTask.type.titleRu} · ${nextTask.type.modeSubtitleRu}"
+        } else null
+        if (modeChanged) modeBannerTimerSec = 1.45f
+
         feedbackController.playConceptAppear(nextTask.focusConcept.soundHz, state.settings)
 
         _uiState.update {
@@ -679,6 +1084,9 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                 activeTask = nextTask,
                 activeTargetId = null,
                 holdProgress = 0f,
+                taskSpawnProgress = 0f,
+                orbAccentColor = EidosCyan,
+                modeTransitionText = modeBanner,
                 difficulty = adaptationEngine.currentParams()
             )
         }
@@ -736,6 +1144,7 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
                 activeTask = null,
                 activeTargetId = null,
                 holdProgress = 0f,
+                modeTransitionText = null,
                 lastSummary = summary,
                 sessionHistory = updatedHistory
             )
@@ -743,4 +1152,9 @@ class EidosViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun getConcept(id: String) = ConceptRepository.getById(id)
+
+    companion object {
+        private const val AUTO_CALIB_DURATION_SEC = 1.15f
+        private const val TASK_SPAWN_GRACE_SEC = 0.45f
+    }
 }

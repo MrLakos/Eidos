@@ -2,6 +2,7 @@ package com.example.engine
 
 import com.example.data.ConceptRepository
 import com.example.model.ActiveTask
+import com.example.model.AnchorNode
 import com.example.model.Concept
 import com.example.model.ConceptRelation
 import com.example.model.DifficultyParams
@@ -10,14 +11,15 @@ import com.example.model.TargetZone
 import com.example.model.TaskType
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * Generates and manages the 3 core EIDOS task types inside one unified game field:
- * - HOLD (Удержание): perceive concept word + sensory marker while holding ball steadily in zone
- * - RECOGNITION (Узнавание): match cue concept among 2-3 target zones
- * - RELATION (Связь понятий): select the target concept matching a clear semantic relation
+ * Generates and manages the 3 visually & interactively distinct EIDOS task modes:
+ * - HOLD (Удержание): single resonance sanctuary placed safely away from the current ball position
+ * - RECOGNITION (Узнавание): precision selection among 2-3 radar-spaced targets away from the ball
+ * - RELATION (Связь понятий): illuminated central Anchor Node with constellation tethers to candidates
  */
 class TaskEngine {
 
@@ -48,14 +50,16 @@ class TaskEngine {
     fun nextTask(
         index: Int,
         difficulty: DifficultyParams,
-        nowMs: Long
+        nowMs: Long,
+        ballNormX: Float = 0f,
+        ballNormY: Float = 0f
     ): ActiveTask? {
         if (index < 0 || index >= sessionSequence.size) return null
         val type = sessionSequence[index]
         return when (type) {
-            TaskType.HOLD -> buildHoldTask(index, difficulty, nowMs)
-            TaskType.RECOGNITION -> buildRecognitionTask(index, difficulty, nowMs)
-            TaskType.RELATION -> buildRelationTask(index, difficulty, nowMs)
+            TaskType.HOLD -> buildHoldTask(index, difficulty, nowMs, ballNormX, ballNormY)
+            TaskType.RECOGNITION -> buildRecognitionTask(index, difficulty, nowMs, ballNormX, ballNormY)
+            TaskType.RELATION -> buildRelationTask(index, difficulty, nowMs, ballNormX, ballNormY)
         }
     }
 
@@ -76,23 +80,37 @@ class TaskEngine {
     private fun buildHoldTask(
         index: Int,
         difficulty: DifficultyParams,
-        nowMs: Long
+        nowMs: Long,
+        ballX: Float,
+        ballY: Float
     ): ActiveTask {
         val concept = popConcept()
         introducedConceptIds.add(concept.id)
 
-        // Place hold zone comfortably away from exact center so user actively guides the orb
-        val angle = Random.nextFloat() * (2f * PI.toFloat())
-        val dist = 0.44f + Random.nextFloat() * 0.14f
-        val tx = (cos(angle) * dist).coerceIn(-0.62f, 0.62f)
-        val ty = (sin(angle) * dist + 0.10f).coerceIn(-0.42f, 0.64f)
+        // Pick a comfortable sanctuary position guaranteed FAR from the current ball location
+        // so a new Hold target NEVER spawns underneath the ball!
+        val candidates = (0 until 16).map { i ->
+            val angle = (i * (2.0 * PI / 16.0) + Random.nextDouble(-0.12, 0.12))
+            val dist = 0.44f + Random.nextFloat() * 0.16f
+            val tx = (cos(angle) * dist).toFloat().coerceIn(-0.58f, 0.58f)
+            val ty = (sin(angle) * dist).toFloat().coerceIn(-0.56f, 0.56f)
+            tx to ty
+        }
+        val farCandidates = candidates.filter { (tx, ty) ->
+            hypot((tx - ballX).toDouble(), (ty - ballY).toDouble()) >= 0.72
+        }
+        val (tx, ty) = if (farCandidates.isNotEmpty()) {
+            farCandidates.random()
+        } else {
+            candidates.maxBy { (cx, cy) -> hypot((cx - ballX).toDouble(), (cy - ballY).toDouble()) }
+        }
 
         val zone = TargetZone(
             id = "hold_${concept.id}_$index",
             concept = concept,
             normX = tx,
             normY = ty,
-            radiusNorm = difficulty.targetRadiusNorm * 1.12f,
+            radiusNorm = difficulty.targetRadiusNorm * 1.15f,
             isCorrect = true,
             labelMode = TargetLabelMode.BOTH
         )
@@ -105,6 +123,7 @@ class TaskEngine {
             promptPrimary = "${concept.ru} / ${concept.en}",
             promptSecondary = concept.description,
             targets = listOf(zone),
+            anchorNode = null,
             requiredHoldSec = difficulty.holdDurationSec,
             difficulty = difficulty,
             startedAtMs = nowMs
@@ -114,9 +133,10 @@ class TaskEngine {
     private fun buildRecognitionTask(
         index: Int,
         difficulty: DifficultyParams,
-        nowMs: Long
+        nowMs: Long,
+        ballX: Float,
+        ballY: Float
     ): ActiveTask {
-        // Favor recently introduced concepts so Hold directly feeds Recognition, or draw fresh
         val concept = if (introducedConceptIds.isNotEmpty() && Random.nextFloat() < 0.6f) {
             ConceptRepository.getById(introducedConceptIds.random()) ?: popConcept()
         } else {
@@ -128,7 +148,6 @@ class TaskEngine {
         val distractors = ConceptRepository.getDistractors(setOf(concept.id), optionCount - 1)
         val options = (listOf(concept) + distractors).shuffled()
 
-        // Higher adaptation reduces bilingual redundancy to test genuine recall
         val askInEnglish = !difficulty.wordDisplayFull && Random.nextBoolean()
         val promptPrimary = if (difficulty.wordDisplayFull) {
             "${concept.ru} / ${concept.en}"
@@ -138,7 +157,7 @@ class TaskEngine {
             concept.ru
         }
         val promptSecondary = if (difficulty.wordDisplayFull) {
-            "Найдите соответствующее понятие на поле"
+            "Найдите соответствующий образ на поле"
         } else if (askInEnglish) {
             "Направьте шарик к русскому соответствию"
         } else {
@@ -151,7 +170,11 @@ class TaskEngine {
             else -> TargetLabelMode.EN_ONLY
         }
 
-        val positions = computeOptionPositions(options.size)
+        val positions = computeSafeRecognitionPositions(
+            count = options.size,
+            ballX = ballX,
+            ballY = ballY
+        )
         val targets = options.mapIndexed { idx, opt ->
             TargetZone(
                 id = "rec_${opt.id}_${index}_$idx",
@@ -172,6 +195,7 @@ class TaskEngine {
             promptPrimary = promptPrimary,
             promptSecondary = promptSecondary,
             targets = targets,
+            anchorNode = null,
             requiredHoldSec = difficulty.confirmDwellSec,
             difficulty = difficulty,
             startedAtMs = nowMs
@@ -181,7 +205,9 @@ class TaskEngine {
     private fun buildRelationTask(
         index: Int,
         difficulty: DifficultyParams,
-        nowMs: Long
+        nowMs: Long,
+        ballX: Float,
+        ballY: Float
     ): ActiveTask {
         val rel = popRelation()
         val fromConcept = ConceptRepository.getById(rel.fromId) ?: ConceptRepository.concepts.first()
@@ -196,7 +222,24 @@ class TaskEngine {
         )
         val options = (listOf(toConcept) + distractors).shuffled()
 
-        val positions = computeOptionPositions(options.size)
+        // Place the Relation Anchor Node on the opposite vertical half from the ball when helpful,
+        // keeping a clean constellation triangle/fan layout away from the ball.
+        val anchorOnTop = ballY <= 0.18f
+        val anchorY = if (anchorOnTop) -0.46f else 0.46f
+        val anchor = AnchorNode(
+            concept = fromConcept,
+            normX = 0f,
+            normY = anchorY,
+            radiusNorm = 0.118f
+        )
+
+        val positions = computeSafeRelationPositions(
+            count = options.size,
+            anchorOnTop = anchorOnTop,
+            ballX = ballX,
+            ballY = ballY
+        )
+
         val targets = options.mapIndexed { idx, opt ->
             TargetZone(
                 id = "rel_${opt.id}_${index}_$idx",
@@ -217,6 +260,7 @@ class TaskEngine {
             promptPrimary = "${fromConcept.ru} / ${fromConcept.en}",
             promptSecondary = rel.promptRu,
             targets = targets,
+            anchorNode = anchor,
             requiredHoldSec = difficulty.confirmDwellSec,
             difficulty = difficulty,
             startedAtMs = nowMs
@@ -224,23 +268,59 @@ class TaskEngine {
     }
 
     /**
-     * Clean, readable non-overlapping spatial layouts in normalized coordinates [-1..1].
-     * Leaves the upper-center clear for the concept prompt header and keeps center free for the orb.
+     * Evaluates candidate spatial constellations and picks the one with maximum clearance
+     * from the current ball position so no target spawns under the orb.
      */
-    private fun computeOptionPositions(count: Int): List<Pair<Float, Float>> {
-        val jitterX = (Random.nextFloat() - 0.5f) * 0.08f
-        val jitterY = (Random.nextFloat() - 0.5f) * 0.06f
-        return if (count == 2) {
+    private fun computeSafeRecognitionPositions(
+        count: Int,
+        ballX: Float,
+        ballY: Float
+    ): List<Pair<Float, Float>> {
+        val candidateLayouts: List<List<Pair<Float, Float>>> = if (count == 2) {
             listOf(
-                (-0.54f + jitterX) to (0.30f + jitterY),
-                (0.54f + jitterX) to (0.30f - jitterY)
+                listOf(-0.54f to -0.34f, 0.54f to 0.34f),
+                listOf(0.54f to -0.34f, -0.54f to 0.34f),
+                listOf(-0.56f to 0.36f, 0.56f to 0.36f),
+                listOf(-0.56f to -0.36f, 0.56f to -0.36f),
+                listOf(0f to -0.52f, 0f to 0.50f)
             )
         } else {
             listOf(
-                (-0.58f + jitterX * 0.5f) to (0.44f + jitterY),
-                (0.58f - jitterX * 0.5f) to (0.44f - jitterY),
-                (jitterX) to (-0.42f + jitterY * 0.5f)
+                listOf(-0.58f to 0.42f, 0.58f to 0.42f, 0f to -0.46f),
+                listOf(-0.58f to -0.42f, 0.58f to -0.42f, 0f to 0.46f),
+                listOf(-0.56f to -0.44f, 0.58f to 0.04f, -0.42f to 0.50f),
+                listOf(0.56f to -0.44f, -0.58f to 0.04f, 0.42f to 0.50f)
             )
         }
+
+        // Maximize the minimum distance between the ball and ANY spawned target
+        return candidateLayouts.maxBy { layout ->
+            layout.minOf { (px, py) -> hypot((px - ballX).toDouble(), (py - ballY).toDouble()) }
+        }.shuffled()
+    }
+
+    private fun computeSafeRelationPositions(
+        count: Int,
+        anchorOnTop: Boolean,
+        ballX: Float,
+        ballY: Float
+    ): List<Pair<Float, Float>> {
+        val sign = if (anchorOnTop) 1f else -1f
+        val candidateLayouts: List<List<Pair<Float, Float>>> = if (count == 2) {
+            listOf(
+                listOf(-0.54f to (0.34f * sign), 0.54f to (0.34f * sign)),
+                listOf(-0.52f to (0.18f * sign), 0.52f to (0.48f * sign)),
+                listOf(-0.52f to (0.48f * sign), 0.52f to (0.18f * sign))
+            )
+        } else {
+            listOf(
+                listOf(-0.58f to (0.18f * sign), 0.58f to (0.18f * sign), 0f to (0.58f * sign)),
+                listOf(-0.58f to (0.46f * sign), 0.58f to (0.46f * sign), 0f to (0.12f * sign))
+            )
+        }
+
+        return candidateLayouts.maxBy { layout ->
+            layout.minOf { (px, py) -> hypot((px - ballX).toDouble(), (py - ballY).toDouble()) }
+        }.shuffled()
     }
 }

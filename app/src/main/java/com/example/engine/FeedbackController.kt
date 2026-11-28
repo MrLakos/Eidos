@@ -14,9 +14,9 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Generates clean, short, non-fatiguing synthesized audio tones via AudioTrack
- * and subtle haptic confirmation pulses via Vibrator / VibratorManager (§11).
- * No background music, no sharp jarring noises.
+ * Tactile and acoustic dialogue controller (§11).
+ * Synthesizes warm, resonant glass-like chimes via AudioTrack and crisp subtle haptic patterns
+ * so every target entry, rhythmic hold step, success, and retry feels responsive and alive.
  */
 class FeedbackController(context: Context) {
 
@@ -41,44 +41,83 @@ class FeedbackController(context: Context) {
         playToneAsync(
             frequencies = listOf(freq),
             durationMs = 135,
-            volume = settings.soundVolume * 0.36f
+            volume = settings.soundVolume * 0.34f
         )
     }
 
-    fun playSuccess(settings: EidosSettings) {
+    fun playTargetEnter(conceptHz: Float, settings: EidosSettings) {
         if (settings.soundEnabled && settings.soundVolume > 0.01f) {
+            val base = if (settings.conceptSoundMarkerEnabled) conceptHz * 1.12f else 520f
             playToneAsync(
-                frequencies = listOf(523.25f, 659.25f),
-                durationMs = 150,
-                volume = settings.soundVolume * 0.44f,
-                staggerMs = 65
+                frequencies = listOf(base),
+                durationMs = 68,
+                volume = settings.soundVolume * 0.24f
             )
         }
-        vibrateShort(settings, durationMs = 26, amplitude = 95)
+        vibrateShort(settings, durationMs = 10, amplitude = 55)
+    }
+
+    fun playHoldRhythmTick(step: Int, conceptHz: Float, settings: EidosSettings) {
+        if (settings.soundEnabled && settings.soundVolume > 0.01f) {
+            val ratio = if (step == 1) 1.25f else 1.5f
+            val base = if (settings.conceptSoundMarkerEnabled) conceptHz * ratio else 480f * ratio
+            playToneAsync(
+                frequencies = listOf(base),
+                durationMs = 75,
+                volume = settings.soundVolume * 0.24f
+            )
+        }
+        vibrateShort(settings, durationMs = 8, amplitude = 48)
+    }
+
+    fun playSuccess(conceptHz: Float, settings: EidosSettings) {
+        if (settings.soundEnabled && settings.soundVolume > 0.01f) {
+            // Warm ascending harmonic triad tailored slightly to concept pitch
+            val root = if (settings.conceptSoundMarkerEnabled) {
+                conceptHz.coerceIn(320f, 520f)
+            } else {
+                440f
+            }
+            playToneAsync(
+                frequencies = listOf(root, root * 1.25f, root * 1.5f),
+                durationMs = 185,
+                volume = settings.soundVolume * 0.48f,
+                staggerMs = 58
+            )
+        }
+        vibrateWaveform(
+            settings = settings,
+            timings = longArrayOf(0, 20, 42, 32),
+            amplitudes = intArrayOf(0, 88, 0, 130)
+        )
     }
 
     fun playError(settings: EidosSettings) {
         if (settings.soundEnabled && settings.soundVolume > 0.01f) {
             playToneAsync(
                 frequencies = listOf(246.9f, 207.6f),
-                durationMs = 130,
+                durationMs = 135,
                 volume = settings.soundVolume * 0.34f,
-                staggerMs = 70
+                staggerMs = 68
             )
         }
-        vibrateShort(settings, durationMs = 18, amplitude = 55)
+        vibrateShort(settings, durationMs = 20, amplitude = 62)
     }
 
     fun playCalibrated(settings: EidosSettings) {
         if (settings.soundEnabled && settings.soundVolume > 0.01f) {
             playToneAsync(
-                frequencies = listOf(440f, 554.37f),
-                durationMs = 110,
-                volume = settings.soundVolume * 0.32f,
-                staggerMs = 55
+                frequencies = listOf(440f, 554.37f, 659.25f),
+                durationMs = 125,
+                volume = settings.soundVolume * 0.36f,
+                staggerMs = 45
             )
         }
-        vibrateShort(settings, durationMs = 20, amplitude = 75)
+        vibrateWaveform(
+            settings = settings,
+            timings = longArrayOf(0, 14, 36, 20),
+            amplitudes = intArrayOf(0, 65, 0, 100)
+        )
     }
 
     private fun vibrateShort(settings: EidosSettings, durationMs: Long, amplitude: Int) {
@@ -93,7 +132,23 @@ class FeedbackController(context: Context) {
                 v.vibrate(durationMs)
             }
         } catch (_: Throwable) {
-            // Gracefully ignore on devices/emulators without haptic hardware
+            // Gracefully ignore on devices without haptic hardware
+        }
+    }
+
+    private fun vibrateWaveform(settings: EidosSettings, timings: LongArray, amplitudes: IntArray) {
+        if (!settings.vibrationEnabled) return
+        val v = vibrator ?: return
+        if (!v.hasVibrator()) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                v.vibrate(VibrationEffect.createWaveform(timings, amplitudes, -1))
+            } else {
+                @Suppress("DEPRECATION")
+                v.vibrate(28L)
+            }
+        } catch (_: Throwable) {
+            // Gracefully ignore
         }
     }
 
@@ -113,7 +168,8 @@ class FeedbackController(context: Context) {
                 val pcm = ShortArray(totalSamples)
                 val noteSamples = (sampleRate * durationMs) / 1000
                 val staggerSamples = (sampleRate * staggerMs) / 1000
-                val ampScale = (Short.MAX_VALUE * volume.coerceIn(0f, 0.7f)) / frequencies.size.coerceAtLeast(1)
+                val ampScale = (Short.MAX_VALUE * volume.coerceIn(0f, 0.72f)) /
+                    frequencies.size.coerceAtLeast(1)
 
                 frequencies.forEachIndexed { noteIdx, freq ->
                     val start = noteIdx * staggerSamples
@@ -121,14 +177,15 @@ class FeedbackController(context: Context) {
                     val len = (end - start).coerceAtLeast(1)
                     for (i in start until end) {
                         val local = (i - start).toFloat() / len.toFloat()
-                        // Smooth raised-sine attack/release envelope to eliminate clicks
                         val env = when {
-                            local < 0.12f -> local / 0.12f
-                            else -> ((1f - local) / 0.88f).let { it * it }
+                            local < 0.09f -> local / 0.09f
+                            else -> ((1f - local) / 0.91f).let { it * it }
                         }
                         val t = (i - start).toDouble() / sampleRate.toDouble()
-                        // Pure sine + gentle second harmonic for warm glass-like tone
-                        val wave = sin(2.0 * PI * freq * t) * 0.85 + sin(4.0 * PI * freq * t) * 0.15
+                        // Warm glass-chime timbre: fundamental + gentle 2nd & 3rd overtone
+                        val wave = sin(2.0 * PI * freq * t) * 0.78 +
+                            sin(4.0 * PI * freq * t) * 0.16 +
+                            sin(6.0 * PI * freq * t) * 0.06
                         val sample = (pcm[i].toInt() + (wave * env * ampScale).toInt())
                             .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                         pcm[i] = sample.toShort()
@@ -162,7 +219,7 @@ class FeedbackController(context: Context) {
 
                 track.write(pcm, 0, pcm.size)
                 track.play()
-                Thread.sleep((totalMs + 35).toLong())
+                Thread.sleep((totalMs + 30).toLong())
                 track.stop()
                 track.release()
             }

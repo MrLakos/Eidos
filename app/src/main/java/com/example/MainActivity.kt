@@ -117,6 +117,7 @@ fun EidosApp(
                 onSensitivityChange = { s -> viewModel.updateSettings { it.copy(sensitivity = s) } },
                 onStartSession = viewModel::startNewGameSession,
                 onSkipToManual = viewModel::skipCalibrationToManual,
+                onToggleFineTune = viewModel::toggleFineTuneCalibration,
                 onFieldSizeChanged = viewModel::updateFieldDimensions,
                 onManualDrag = viewModel::onManualPointerDownOrMove,
                 onManualRelease = viewModel::onManualPointerUp
